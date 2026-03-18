@@ -1,0 +1,1001 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>פורטל ניהול תכניות</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700;800;900&display=swap" rel="stylesheet" />
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body { background: #060D18; color: #C5DAF0; font-family: 'Heebo', 'Segoe UI', Arial, sans-serif; direction: rtl; min-height: 100vh; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: #0A1825; }
+  ::-webkit-scrollbar-thumb { background: #183050; border-radius: 3px; }
+  ::-webkit-scrollbar-thumb:hover { background: #1E3C60; }
+  input, select, textarea, button { font-family: inherit; direction: rtl; }
+  input[type=number] { -moz-appearance: textfield; }
+  input[type=number]::-webkit-inner-spin-button,
+  input[type=number]::-webkit-outer-spin-button { -webkit-appearance: none; }
+  * { transition: border-color 0.15s, background-color 0.15s; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useCallback } = React;
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+const uid = () => '_' + Math.random().toString(36).substr(2, 9);
+const DEFAULT_KM = 60;
+const STORAGE_KEY = 'itc-portal-v3';
+
+const COALITION_RATES = { guidance: 335, writing: 150, dev: 250, travelPerKm: 2 };
+const FREELANCE_RATES = { guidance: 268, writing: 120, dev: 220 };
+const NSM_RATES       = { guidance: 519, prep: 40, travelPerKm: 1.4 };
+const SUPPLIER_TYPES  = ['אוכל', 'השכרת מקום', 'הדפסות', 'שונות'];
+const STATUS_OPTIONS  = ['לא התחיל', 'בתהליך', 'הושלם', 'בהמתנה'];
+const RATE_TYPES      = [
+  { value: 'coalition', label: 'קואליציה' },
+  { value: 'freelance', label: 'פרילנס' },
+  { value: 'supplier',  label: 'ספק' },
+  { value: 'nsm',       label: 'נש"מ' },
+];
+const EMPTY_DATA = { projects: [], budgets: [], assignments: [], tracking: [], summaries: [] };
+
+// ─── Colors ───────────────────────────────────────────────────────────────────
+const C = {
+  bg:'#060D18', surface:'#0A1825', card:'#0C2035', cardHov:'#102848',
+  border:'#183050', borderLight:'#1E3C60',
+  teal:'#0C6565', tealMid:'#158080', tealBright:'#2AB3B1',
+  pink:'#761A44', pinkMid:'#962558', pinkBright:'#C0445A',
+  navy:'#0A2040', navyMid:'#102855', navyBright:'#1A4080',
+  yellow:'#795E00', yellowMid:'#987600', yellowBright:'#C8A200',
+  text:'#C5DAF0', textBright:'#E8F3FF', muted:'#6080A0',
+  success:'#186035', successBrt:'#22A055', dangerBrt:'#A02832',
+};
+
+// ─── Calculators ──────────────────────────────────────────────────────────────
+const calcCoalition = b => {
+  const g=Number(b.numGuides)||1, m=Number(b.numMeetings)||1;
+  const gh=Number(b.guidanceHours)||0, wh=Number(b.writingHours)||0, dh=Number(b.devHours)||0;
+  const km=Number(b.travelKm)||DEFAULT_KM;
+  const guidance=COALITION_RATES.guidance*g*gh*m, writing=COALITION_RATES.writing*g*wh*m;
+  const dev=COALITION_RATES.dev*g*dh*m, travel=COALITION_RATES.travelPerKm*km*2*g*m;
+  const subtotal=guidance+writing+dev+travel;
+  const pct=(b.addOrgOverhead?.05:0)+(b.addOrgMgmt?.10:0)+(b.addCoalOverhead?.10:0)+(b.addCoalMgmt?.10:0);
+  const additions=subtotal*pct;
+  return {guidance,writing,dev,travel,subtotal,additions,total:subtotal+additions};
+};
+const calcFreelance = b => {
+  const g=Number(b.numGuides)||1, m=Number(b.numMeetings)||1;
+  const gh=Number(b.guidanceHours)||0, wh=Number(b.writingHours)||0, dh=Number(b.devHours)||0;
+  const guidance=FREELANCE_RATES.guidance*g*gh*m, writing=FREELANCE_RATES.writing*g*wh*m, dev=FREELANCE_RATES.dev*g*dh*m;
+  const subtotal=guidance+writing+dev;
+  const pct=(b.addCoalOverhead?.10:0)+(b.addCoalMgmt?.10:0);
+  const additions=subtotal*pct;
+  return {guidance,writing,dev,subtotal,additions,total:subtotal+additions};
+};
+const calcSupplier = b => {
+  const items=b.items||[];
+  const subtotal=items.reduce((s,it)=>s+(Number(it.quantity)||0)*(Number(it.rate)||0),0);
+  const pct=(b.addCoalOverhead?.10:0)+(b.addCoalMgmt?.10:0);
+  const additions=subtotal*pct;
+  return {subtotal,additions,total:subtotal+additions};
+};
+const calcNsm = b => {
+  const g=Number(b.numGuides)||1, m=Number(b.numMeetings)||1;
+  const gh=Number(b.guidanceHours)||0, km=Number(b.travelKm)||DEFAULT_KM;
+  const prepH=b.prepHoursOverride!==undefined&&b.prepHoursOverride!==''?Number(b.prepHoursOverride):gh/3;
+  const guidance=NSM_RATES.guidance*g*gh*m, prep=NSM_RATES.prep*g*prepH*m;
+  const travel=NSM_RATES.travelPerKm*km*2*g*m;
+  return {guidance,prep,travel,prepH,total:guidance+prep+travel};
+};
+const calcBudget = b => {
+  if(b.type==='coalition') return calcCoalition(b);
+  if(b.type==='freelance') return calcFreelance(b);
+  if(b.type==='supplier')  return calcSupplier(b);
+  if(b.type==='nsm')       return calcNsm(b);
+  return {total:0};
+};
+
+// ─── Data Helpers ─────────────────────────────────────────────────────────────
+const findProject    = (data,pid)         => data.projects.find(p=>p.id===pid);
+const findSubproject = (data,pid,sid)     => findProject(data,pid)?.subprojects?.find(s=>s.id===sid);
+const findTask       = (data,pid,sid,tid) => findSubproject(data,pid,sid)?.tasks?.find(t=>t.id===tid);
+const getAllTasks     = data => {
+  const r=[];
+  for(const p of data.projects) for(const sp of p.subprojects||[]) for(const t of sp.tasks||[])
+    r.push({taskId:t.id,taskName:t.name,taskNotes:t.notes,subprojectName:sp.name,subprojectId:sp.id,projectName:p.name,projectId:p.id});
+  return r;
+};
+const fmt = n => Number(n||0).toLocaleString('he-IL',{minimumFractionDigits:0,maximumFractionDigits:0});
+
+// ─── Base Styles ──────────────────────────────────────────────────────────────
+const cs = {
+  input:{background:C.surface,border:`1px solid ${C.border}`,borderRadius:6,color:C.text,padding:'8px 12px',fontSize:13,fontFamily:'inherit',width:'100%',outline:'none'},
+  card:{background:C.card,border:`1px solid ${C.border}`,borderRadius:10,padding:16,marginBottom:12},
+  label:{fontSize:12,color:C.muted,marginBottom:4,display:'block',fontWeight:600},
+  row:{display:'flex',gap:12,alignItems:'flex-start',marginBottom:12,flexWrap:'wrap'},
+  divider:{borderTop:`1px solid ${C.border}`,margin:'14px 0'},
+  sectionTitle:{fontSize:17,fontWeight:800,color:C.tealBright,marginBottom:16,letterSpacing:-0.3},
+};
+const btnStyle = v => ({
+  padding:'8px 16px',border:'none',borderRadius:6,cursor:'pointer',fontSize:13,fontFamily:'inherit',fontWeight:700,
+  background:v==='danger'?'#6A1520':v==='yellow'?C.yellowMid:v==='pink'?C.pinkMid:v==='ghost'?'transparent':C.tealMid,
+  color:C.textBright,
+});
+const chipStyle = (color=C.teal) => ({
+  display:'inline-block',padding:'2px 10px',borderRadius:20,marginLeft:4,
+  background:color+'28',border:`1px solid ${color}55`,color:C.textBright,fontSize:11,
+});
+
+// ─── Atomic Components ────────────────────────────────────────────────────────
+const Inp = ({label,value,onChange,type='text',placeholder,disabled,style:ex}) => (
+  <div style={ex}>
+    {label && <label style={cs.label}>{label}</label>}
+    <input type={type} value={value??''} placeholder={placeholder}
+      onChange={e=>onChange(type==='number'?(e.target.value===''?'':Number(e.target.value)):e.target.value)}
+      disabled={disabled}
+      style={{...cs.input,...(disabled?{opacity:.5,cursor:'not-allowed'}:{})}} />
+  </div>
+);
+
+const Sel = ({label,value,onChange,options=[],emptyLabel='-- בחר --',style:ex}) => (
+  <div style={ex}>
+    {label && <label style={cs.label}>{label}</label>}
+    <select value={value??''} onChange={e=>onChange(e.target.value)}
+      style={{...cs.input,cursor:'pointer'}}>
+      {emptyLabel && <option value="">{emptyLabel}</option>}
+      {options.map(o=><option key={o.value??o} value={o.value??o}>{o.label??o}</option>)}
+    </select>
+  </div>
+);
+
+const Btn = ({onClick,children,variant,disabled,style:ex}) => (
+  <button onClick={onClick} disabled={disabled}
+    style={{...btnStyle(variant),...(disabled?{opacity:.5,cursor:'not-allowed'}:{}),...ex}}>
+    {children}
+  </button>
+);
+
+const Chk = ({label,checked,onChange}) => (
+  <label style={{display:'flex',alignItems:'center',gap:8,cursor:'pointer',fontSize:13,color:C.text,marginBottom:6}}>
+    <input type="checkbox" checked={!!checked} onChange={e=>onChange(e.target.checked)}
+      style={{cursor:'pointer',width:15,height:15,accentColor:C.tealBright}} />
+    {label}
+  </label>
+);
+
+const TA = ({value,onChange,placeholder,rows=3}) => (
+  <textarea value={value??''} onChange={e=>onChange(e.target.value)}
+    placeholder={placeholder} rows={rows}
+    style={{...cs.input,resize:'vertical',minHeight:rows*22}} />
+);
+
+const Divider = () => <div style={cs.divider} />;
+
+const MoneyRow = ({label,value,color,bold}) => (
+  <div style={{display:'flex',justifyContent:'space-between',marginBottom:6,alignItems:'center'}}>
+    <span style={{color:C.muted,fontSize:12}}>{label}</span>
+    <span style={{color:color||C.text,fontSize:13,fontWeight:bold?800:400,fontVariantNumeric:'tabular-nums'}}>₪{fmt(value)}</span>
+  </div>
+);
+
+// ─── Section 1: Planning ──────────────────────────────────────────────────────
+function ProjectPlanning({data,updateData}) {
+  const [selPid,setSelPid]=useState('');
+  const [selSpid,setSelSpid]=useState('');
+  const [editPid,setEditPid]=useState(null);
+  const [editSpid,setEditSpid]=useState(null);
+  const [editTid,setEditTid]=useState(null);
+  const [newPN,setNewPN]=useState('');
+  const [newSpN,setNewSpN]=useState('');
+  const [newTN,setNewTN]=useState('');
+  const [newTNotes,setNewTNotes]=useState('');
+
+  const setProjects=p=>updateData({projects:p});
+  const updP=(pid,ch)=>setProjects(data.projects.map(p=>p.id===pid?{...p,...ch}:p));
+  const updSp=(pid,sid,ch)=>updP(pid,{subprojects:(data.projects.find(p=>p.id===pid)?.subprojects||[]).map(sp=>sp.id===sid?{...sp,...ch}:sp)});
+  const updT=(pid,sid,tid,ch)=>{
+    const sp=data.projects.find(p=>p.id===pid)?.subprojects?.find(s=>s.id===sid);
+    updSp(pid,sid,{tasks:(sp?.tasks||[]).map(t=>t.id===tid?{...t,...ch}:t)});
+  };
+
+  const selP=data.projects.find(p=>p.id===selPid);
+  const selSp=selP?.subprojects?.find(sp=>sp.id===selSpid);
+
+  const addP=()=>{if(!newPN.trim())return;const p={id:uid(),name:newPN.trim(),notes:'',subprojects:[]};setProjects([...data.projects,p]);setNewPN('');setSelPid(p.id);setSelSpid('');};
+  const delP=pid=>{if(!confirm('למחוק פרויקט?'))return;setProjects(data.projects.filter(p=>p.id!==pid));if(selPid===pid){setSelPid('');setSelSpid('');}};
+  const addSp=()=>{if(!selP||!newSpN.trim())return;const sp={id:uid(),name:newSpN.trim(),tasks:[]};updP(selPid,{subprojects:[...(selP.subprojects||[]),sp]});setNewSpN('');setSelSpid(sp.id);};
+  const delSp=sid=>{if(!confirm('למחוק תת-פרויקט?'))return;updP(selPid,{subprojects:(selP?.subprojects||[]).filter(sp=>sp.id!==sid)});if(selSpid===sid)setSelSpid('');};
+  const addT=()=>{if(!selSp||!newTN.trim())return;const t={id:uid(),name:newTN.trim(),notes:newTNotes};updSp(selPid,selSpid,{tasks:[...(selSp.tasks||[]),t]});setNewTN('');setNewTNotes('');};
+  const delT=tid=>{if(!confirm('למחוק משימה?'))return;updSp(selPid,selSpid,{tasks:(selSp?.tasks||[]).filter(t=>t.id!==tid)});};
+
+  const col={background:C.card,border:`1px solid ${C.border}`,borderRadius:12,padding:18,flex:1,minWidth:0};
+
+  return (
+    <div style={{display:'flex',gap:20}}>
+      {/* Projects */}
+      <div style={col}>
+        <div style={cs.sectionTitle}>📂 פרויקטים</div>
+        <div style={{display:'flex',gap:8,marginBottom:14}}>
+          <input value={newPN} onChange={e=>setNewPN(e.target.value)} placeholder="שם פרויקט חדש..."
+            onKeyDown={e=>e.key==='Enter'&&addP()}
+            style={{...cs.input,flex:1}} />
+          <Btn onClick={addP}>+ הוסף</Btn>
+        </div>
+        {data.projects.map(p=>(
+          <div key={p.id} onClick={()=>{setSelPid(p.id);setSelSpid('');setEditPid(null);}}
+            style={{...cs.card,cursor:'pointer',marginBottom:8,
+              borderColor:selPid===p.id?C.tealBright:C.border,
+              background:selPid===p.id?C.teal+'18':C.card}}>
+            {editPid===p.id?(
+              <div onClick={e=>e.stopPropagation()}>
+                <input value={p.name} onChange={e=>updP(p.id,{name:e.target.value})} style={cs.input} />
+                <textarea value={p.notes||''} onChange={e=>updP(p.id,{notes:e.target.value})}
+                  placeholder="הערות לפרויקט..." rows={2} style={{...cs.input,resize:'vertical',marginTop:8}} />
+                <div style={{display:'flex',gap:6,marginTop:8}}>
+                  <Btn onClick={()=>setEditPid(null)}>✓ שמור</Btn>
+                  <Btn onClick={()=>delP(p.id)} variant="danger">🗑 מחק</Btn>
+                </div>
+              </div>
+            ):(
+              <div style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}>
+                <div>
+                  <div style={{fontWeight:selPid===p.id?700:400,fontSize:14}}>{p.name}</div>
+                  {p.notes&&<div style={{fontSize:11,color:C.muted,marginTop:2}}>{p.notes}</div>}
+                </div>
+                <button onClick={e=>{e.stopPropagation();setSelPid(p.id);setEditPid(p.id);}}
+                  style={{background:'transparent',border:'none',cursor:'pointer',fontSize:16,padding:'4px 6px'}}>✏️</button>
+              </div>
+            )}
+          </div>
+        ))}
+        {data.projects.length===0&&<p style={{color:C.muted,fontSize:13}}>לא הוגדרו פרויקטים עדיין</p>}
+      </div>
+
+      {/* Subprojects */}
+      <div style={col}>
+        <div style={cs.sectionTitle}>📁 תתי פרויקט</div>
+        {!selP?<p style={{color:C.muted,fontSize:13}}>← בחר פרויקט</p>:(
+          <>
+            <div style={{display:'flex',gap:8,marginBottom:14}}>
+              <input value={newSpN} onChange={e=>setNewSpN(e.target.value)} placeholder="שם תת-פרויקט..."
+                onKeyDown={e=>e.key==='Enter'&&addSp()} style={{...cs.input,flex:1}} />
+              <Btn onClick={addSp}>+ הוסף</Btn>
+            </div>
+            {(selP.subprojects||[]).map(sp=>(
+              <div key={sp.id} onClick={()=>{setSelSpid(sp.id);setEditSpid(null);}}
+                style={{...cs.card,cursor:'pointer',marginBottom:8,
+                  borderColor:selSpid===sp.id?C.pinkBright:C.border,
+                  background:selSpid===sp.id?C.pink+'18':C.card}}>
+                {editSpid===sp.id?(
+                  <div onClick={e=>e.stopPropagation()}>
+                    <input value={sp.name} onChange={e=>updSp(selPid,sp.id,{name:e.target.value})} style={cs.input} />
+                    <div style={{display:'flex',gap:6,marginTop:8}}>
+                      <Btn onClick={()=>setEditSpid(null)}>✓ שמור</Btn>
+                      <Btn onClick={()=>delSp(sp.id)} variant="danger">🗑 מחק</Btn>
+                    </div>
+                  </div>
+                ):(
+                  <div style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}>
+                    <span style={{fontWeight:selSpid===sp.id?700:400,fontSize:14}}>{sp.name}</span>
+                    <button onClick={e=>{e.stopPropagation();setSelSpid(sp.id);setEditSpid(sp.id);}}
+                      style={{background:'transparent',border:'none',cursor:'pointer',fontSize:16,padding:'4px 6px'}}>✏️</button>
+                  </div>
+                )}
+              </div>
+            ))}
+            {selP.subprojects?.length===0&&<p style={{color:C.muted,fontSize:13}}>לא הוגדרו תתי פרויקט</p>}
+          </>
+        )}
+      </div>
+
+      {/* Tasks */}
+      <div style={col}>
+        <div style={cs.sectionTitle}>✅ משימות</div>
+        {!selSp?<p style={{color:C.muted,fontSize:13}}>← בחר תת-פרויקט</p>:(
+          <>
+            <div style={{marginBottom:14}}>
+              <input value={newTN} onChange={e=>setNewTN(e.target.value)} placeholder="שם משימה..."
+                style={{...cs.input,marginBottom:8}} />
+              <textarea value={newTNotes} onChange={e=>setNewTNotes(e.target.value)}
+                placeholder="הערות למשימה..." rows={2}
+                style={{...cs.input,resize:'vertical',marginBottom:8}} />
+              <Btn onClick={addT} style={{width:'100%'}}>+ הוסף משימה</Btn>
+            </div>
+            {(selSp.tasks||[]).map(t=>(
+              <div key={t.id} style={{...cs.card,marginBottom:8}}>
+                {editTid===t.id?(
+                  <>
+                    <input value={t.name} onChange={e=>updT(selPid,selSpid,t.id,{name:e.target.value})} style={cs.input} />
+                    <textarea value={t.notes||''} onChange={e=>updT(selPid,selSpid,t.id,{notes:e.target.value})}
+                      placeholder="הערות..." rows={2} style={{...cs.input,resize:'vertical',marginTop:8}} />
+                    <div style={{display:'flex',gap:6,marginTop:8}}>
+                      <Btn onClick={()=>setEditTid(null)}>✓ שמור</Btn>
+                      <Btn onClick={()=>delT(t.id)} variant="danger">🗑 מחק</Btn>
+                    </div>
+                  </>
+                ):(
+                  <div style={{display:'flex',justifyContent:'space-between',alignItems:'flex-start'}}>
+                    <div style={{flex:1,minWidth:0}}>
+                      <div style={{fontWeight:600,fontSize:13}}>{t.name}</div>
+                      {t.notes&&<div style={{fontSize:11,color:C.muted,marginTop:3}}>{t.notes}</div>}
+                    </div>
+                    <button onClick={()=>setEditTid(t.id)}
+                      style={{background:'transparent',border:'none',cursor:'pointer',fontSize:16,padding:'4px 6px',flexShrink:0}}>✏️</button>
+                  </div>
+                )}
+              </div>
+            ))}
+            {selSp.tasks?.length===0&&<p style={{color:C.muted,fontSize:13}}>לא הוגדרו משימות</p>}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ─── Section 2: Budget Setup ──────────────────────────────────────────────────
+const emptyForm = () => ({
+  projectId:'',subprojectId:'',taskId:'',type:'coalition',
+  numGuides:1,numMeetings:1,guidanceHours:2,writingHours:1,devHours:1,
+  travelKm:DEFAULT_KM,prepHoursOverride:'',
+  addOrgOverhead:false,addOrgMgmt:false,addCoalOverhead:false,addCoalMgmt:false,
+  items:[],notes:'',
+});
+
+function BudgetSetup({data,updateData}) {
+  const [form,setForm]=useState(emptyForm());
+  const [editBid,setEditBid]=useState(null);
+  const [filterPid,setFilterPid]=useState('');
+  const up=(f,v)=>setForm(pr=>({...pr,[f]:v}));
+
+  const selP=data.projects.find(p=>p.id===form.projectId);
+  const subprojects=selP?.subprojects||[];
+  const selSp=subprojects.find(sp=>sp.id===form.subprojectId);
+  const tasks=selSp?.tasks||[];
+  const calc=calcBudget(form);
+  const isSupplier=form.type==='supplier', isNsm=form.type==='nsm';
+  const rateMap=form.type==='freelance'?FREELANCE_RATES:form.type==='nsm'?NSM_RATES:COALITION_RATES;
+  const prepH=form.prepHoursOverride!==''&&form.prepHoursOverride!==undefined?Number(form.prepHoursOverride):(Number(form.guidanceHours)||0)/3;
+
+  const addItem=()=>up('items',[...(form.items||[]),{id:uid(),name:'',type:'שונות',quantity:1,rate:0}]);
+  const updItem=(iid,ch)=>up('items',(form.items||[]).map(it=>it.id===iid?{...it,...ch}:it));
+  const delItem=iid=>up('items',(form.items||[]).filter(it=>it.id!==iid));
+
+  const save=()=>{
+    if(!form.projectId)return alert('בחר פרויקט');
+    if(editBid){updateData({budgets:data.budgets.map(b=>b.id===editBid?{...form,id:editBid}:b)});setEditBid(null);}
+    else updateData({budgets:[...data.budgets,{...form,id:uid()}]});
+    setForm(emptyForm());
+  };
+  const loadB=b=>{setForm({...b});setEditBid(b.id);};
+  const delB=bid=>{if(!confirm('למחוק תקציב?'))return;updateData({budgets:data.budgets.filter(b=>b.id!==bid)});if(editBid===bid){setEditBid(null);setForm(emptyForm());}};
+
+  const filtered=filterPid?data.budgets.filter(b=>b.projectId===filterPid):data.budgets;
+
+  const TypeChip=({type})=>{
+    const tl=RATE_TYPES.find(r=>r.value===type)?.label;
+    const tc=type==='coalition'?C.teal:type==='freelance'?C.pink:type==='nsm'?C.yellow:C.navyBright;
+    return <span style={chipStyle(tc)}>{tl}</span>;
+  };
+
+  return (
+    <div style={{display:'grid',gridTemplateColumns:'1.5fr 1fr',gap:20}}>
+      {/* Form */}
+      <div style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:12,padding:20}}>
+        <div style={cs.sectionTitle}>{editBid?'✏️ עריכת':'💰 הגדרת'} תקציב</div>
+
+        <div style={cs.row}>
+          <Sel label="פרויקט" value={form.projectId} style={{flex:1}}
+            onChange={v=>{up('projectId',v);up('subprojectId','');up('taskId','');}}
+            options={data.projects.map(p=>({value:p.id,label:p.name}))} emptyLabel="-- בחר פרויקט --" />
+        </div>
+        {form.projectId&&<div style={cs.row}>
+          <Sel label="תת-פרויקט" value={form.subprojectId} style={{flex:1}}
+            onChange={v=>{up('subprojectId',v);up('taskId','');}}
+            options={subprojects.map(sp=>({value:sp.id,label:sp.name}))} emptyLabel="-- בחר תת-פרויקט --" />
+        </div>}
+        {form.subprojectId&&<div style={cs.row}>
+          <Sel label="משימה" value={form.taskId} style={{flex:1}} onChange={v=>up('taskId',v)}
+            options={tasks.map(t=>({value:t.id,label:t.name}))} emptyLabel="-- בחר משימה --" />
+        </div>}
+        <div style={cs.row}>
+          <Sel label="סוג תעריף" value={form.type} style={{flex:1}} onChange={v=>up('type',v)} options={RATE_TYPES} emptyLabel={null} />
+        </div>
+
+        <Divider />
+
+        {/* Supplier Items */}
+        {isSupplier?(
+          <div>
+            <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:12}}>
+              <span style={{fontSize:14,fontWeight:700,color:C.textBright}}>פריטים</span>
+              <Btn onClick={addItem}>+ הוסף פריט</Btn>
+            </div>
+            {(form.items||[]).map(it=>(
+              <div key={it.id} style={{background:C.surface,borderRadius:8,padding:12,marginBottom:8,border:`1px solid ${C.borderLight}`}}>
+                <div style={{display:'grid',gridTemplateColumns:'2fr 1fr 1fr 1fr 34px',gap:8,alignItems:'flex-end'}}>
+                  <div>
+                    <label style={cs.label}>תיאור</label>
+                    <input value={it.name} onChange={e=>updItem(it.id,{name:e.target.value})} placeholder="תיאור פריט..." style={cs.input} />
+                  </div>
+                  <div>
+                    <label style={cs.label}>סוג</label>
+                    <select value={it.type} onChange={e=>updItem(it.id,{type:e.target.value})} style={cs.input}>
+                      {SUPPLIER_TYPES.map(s=><option key={s} value={s}>{s}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label style={cs.label}>כמות</label>
+                    <input type="number" value={it.quantity} onChange={e=>updItem(it.id,{quantity:Number(e.target.value)})} style={cs.input} />
+                  </div>
+                  <div>
+                    <label style={cs.label}>תעריף ₪</label>
+                    <input type="number" value={it.rate} onChange={e=>updItem(it.id,{rate:Number(e.target.value)})} style={cs.input} />
+                  </div>
+                  <button onClick={()=>delItem(it.id)} style={{...btnStyle('danger'),padding:'8px',alignSelf:'flex-end'}}>×</button>
+                </div>
+                <div style={{textAlign:'left',marginTop:4,fontSize:12,color:C.tealBright,fontWeight:700}}>₪{fmt((it.quantity||0)*(it.rate||0))}</div>
+              </div>
+            ))}
+            {(form.items||[]).length===0&&<p style={{color:C.muted,fontSize:13}}>לחץ "הוסף פריט" להוספת פריט ספק</p>}
+          </div>
+        ):(
+          /* Hours Form */
+          <div>
+            <div style={cs.row}>
+              <Inp label="מס' מנחים" type="number" value={form.numGuides} onChange={v=>up('numGuides',v)} style={{flex:1}} />
+              <Inp label="מס' מפגשים" type="number" value={form.numMeetings} onChange={v=>up('numMeetings',v)} style={{flex:1}} />
+            </div>
+            <div style={cs.row}>
+              <Inp label={`שעות הנחייה/מפגש (₪${isNsm?NSM_RATES.guidance:rateMap.guidance})`}
+                type="number" value={form.guidanceHours} onChange={v=>up('guidanceHours',v)} style={{flex:1}} />
+              {!isNsm&&<Inp label={`שעות כתיבה/מפגש (₪${rateMap.writing})`}
+                type="number" value={form.writingHours} onChange={v=>up('writingHours',v)} style={{flex:1}} />}
+            </div>
+            {!isNsm&&<div style={cs.row}>
+              <Inp label={`שעות פיתוח/מפגש (₪${rateMap.dev})`}
+                type="number" value={form.devHours} onChange={v=>up('devHours',v)} style={{flex:1}} />
+            </div>}
+            {isNsm&&<div style={cs.row}>
+              <Inp label={`שעות הכנה/מפגש (₪${NSM_RATES.prep}) — ברירת מחדל: ${((Number(form.guidanceHours)||0)/3).toFixed(2)}`}
+                type="number" value={form.prepHoursOverride}
+                placeholder={`${((Number(form.guidanceHours)||0)/3).toFixed(2)}`}
+                onChange={v=>up('prepHoursOverride',v)} style={{flex:1}} />
+            </div>}
+            <div style={cs.row}>
+              <Inp label={`ק"מ לכיוון × 2 (₪${isNsm?NSM_RATES.travelPerKm:COALITION_RATES.travelPerKm}/ק"מ)`}
+                type="number" value={form.travelKm} onChange={v=>up('travelKm',v)} style={{flex:1}} />
+            </div>
+          </div>
+        )}
+
+        <Divider />
+        <div style={{fontSize:13,fontWeight:700,color:C.textBright,marginBottom:10}}>תוספות (%)</div>
+        <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:4}}>
+          {form.type==='coalition'&&<>
+            <Chk label="תקורת ארגון (5%)"  checked={form.addOrgOverhead} onChange={v=>up('addOrgOverhead',v)} />
+            <Chk label="ניהול ארגון (10%)" checked={form.addOrgMgmt}     onChange={v=>up('addOrgMgmt',v)} />
+          </>}
+          <Chk label="תקורת קואליציה (10%)" checked={form.addCoalOverhead} onChange={v=>up('addCoalOverhead',v)} />
+          <Chk label="ניהול קואליציה (10%)" checked={form.addCoalMgmt}     onChange={v=>up('addCoalMgmt',v)} />
+        </div>
+
+        {/* Budget Breakdown */}
+        <div style={{background:C.navyMid,borderRadius:8,padding:14,marginTop:14}}>
+          {!isSupplier&&!isNsm&&<><MoneyRow label="הנחייה" value={calc.guidance} /><MoneyRow label="כתיבה" value={calc.writing} /><MoneyRow label="פיתוח" value={calc.dev} /></>}
+          {isNsm&&<><MoneyRow label="הנחייה" value={calc.guidance} /><MoneyRow label={`הכנה (${prepH.toFixed(2)} שע')`} value={calc.prep} /></>}
+          {!isSupplier&&<MoneyRow label="נסיעות" value={calc.travel} />}
+          {isSupplier&&<MoneyRow label="סה״כ פריטים" value={calc.subtotal} />}
+          {!isNsm&&(calc.subtotal||0)>0&&<><Divider /><MoneyRow label="סה״כ לפני תוספות" value={calc.subtotal} bold /></>}
+          {!isNsm&&(calc.additions||0)>0&&<MoneyRow label="תוספות" value={calc.additions} color={C.yellowBright} />}
+          <Divider />
+          <MoneyRow label="סה״כ כולל" value={calc.total} bold color={C.tealBright} />
+        </div>
+
+        <Divider />
+        <label style={cs.label}>הערות</label>
+        <TA value={form.notes} onChange={v=>up('notes',v)} placeholder="הערות לתקציב..." rows={2} />
+        <div style={{display:'flex',gap:8,marginTop:12}}>
+          <Btn onClick={save} style={{flex:1}}>{editBid?'💾 עדכן תקציב':'+ שמור תקציב'}</Btn>
+          {editBid&&<Btn onClick={()=>{setEditBid(null);setForm(emptyForm());}} variant="">✕ ביטול</Btn>}
+        </div>
+      </div>
+
+      {/* Budget List */}
+      <div style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:12,padding:20}}>
+        <div style={cs.sectionTitle}>📋 תקציבים שמורים ({data.budgets.length})</div>
+        <Sel value={filterPid} onChange={setFilterPid}
+          options={data.projects.map(p=>({value:p.id,label:p.name}))} emptyLabel="כל הפרויקטים" />
+        <div style={{marginTop:14,maxHeight:'72vh',overflowY:'auto',paddingLeft:2}}>
+          {filtered.length===0?<p style={{color:C.muted,fontSize:13}}>אין תקציבים עדיין</p>
+          :filtered.map(b=>{
+            const proj=findProject(data,b.projectId);
+            const sp=findSubproject(data,b.projectId,b.subprojectId);
+            const task=findTask(data,b.projectId,b.subprojectId,b.taskId);
+            const bc=calcBudget(b);
+            const tc=b.type==='nsm'?C.yellowBright:C.tealBright;
+            return (
+              <div key={b.id} style={{...cs.card,marginBottom:8}}>
+                <div style={{display:'flex',justifyContent:'space-between',alignItems:'flex-start'}}>
+                  <div style={{flex:1,minWidth:0,marginLeft:8}}>
+                    <div style={{fontWeight:700,fontSize:13}}>{proj?.name||'—'}</div>
+                    <div style={{fontSize:11,color:C.muted,marginTop:2}}>{sp?.name}{task?` / ${task.name}`:''}</div>
+                    <TypeChip type={b.type} />
+                    {b.type!=='supplier'&&<span style={{fontSize:11,color:C.muted,marginRight:8}}>{b.numGuides} מנחים × {b.numMeetings} מפגשים</span>}
+                    {b.notes&&<div style={{fontSize:11,color:C.muted,marginTop:4,fontStyle:'italic'}}>{b.notes}</div>}
+                  </div>
+                  <div style={{flexShrink:0,textAlign:'left'}}>
+                    <div style={{fontSize:20,fontWeight:900,color:tc}}>₪{fmt(bc.total)}</div>
+                    <div style={{display:'flex',gap:4,marginTop:4,justifyContent:'flex-end'}}>
+                      <Btn onClick={()=>loadB(b)} style={{padding:'4px 8px',fontSize:12}}>✏️</Btn>
+                      <Btn onClick={()=>delB(b.id)} variant="danger" style={{padding:'4px 8px',fontSize:12}}>🗑</Btn>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Section 3: Assignment ────────────────────────────────────────────────────
+const emptyAssign=()=>({taskId:'',type:'guide',name:'',organization:'',budgetId:'',notes:''});
+
+function TaskAssignment({data,updateData}) {
+  const [form,setForm]=useState(emptyAssign());
+  const [editAid,setEditAid]=useState(null);
+  const up=(f,v)=>setForm(pr=>({...pr,[f]:v}));
+  const allTasks=getAllTasks(data);
+  const taskBudgets=data.budgets.filter(b=>b.taskId===form.taskId);
+
+  const save=()=>{
+    if(!form.taskId||!form.name.trim())return alert('בחר משימה ורשום שם');
+    if(editAid){updateData({assignments:data.assignments.map(a=>a.id===editAid?{...form,id:editAid}:a)});setEditAid(null);}
+    else updateData({assignments:[...data.assignments,{...form,id:uid()}]});
+    setForm(emptyAssign());
+  };
+  const load=a=>{setForm({...a});setEditAid(a.id);};
+  const del=aid=>{if(!confirm('למחוק שיוך?'))return;updateData({assignments:data.assignments.filter(a=>a.id!==aid)});if(editAid===aid){setEditAid(null);setForm(emptyAssign());}};
+
+  return (
+    <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:20}}>
+      <div style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:12,padding:20}}>
+        <div style={cs.sectionTitle}>{editAid?'✏️ עריכת':'👥'} שיוך משימה</div>
+        <Sel label="משימה" value={form.taskId} onChange={v=>up('taskId',v)}
+          options={allTasks.map(t=>({value:t.taskId,label:`${t.projectName} / ${t.subprojectName} / ${t.taskName}`}))}
+          emptyLabel="-- בחר משימה --" />
+        <div style={{...cs.row,marginTop:12}}>
+          <Sel label="סוג" value={form.type} style={{flex:1}} onChange={v=>up('type',v)}
+            options={[{value:'guide',label:'מנחה'},{value:'supplier',label:'ספק'}]} emptyLabel={null} />
+        </div>
+        <div style={cs.row}>
+          <Inp label="שם מנחה / ספק" value={form.name} onChange={v=>up('name',v)} placeholder="שם..." style={{flex:1}} />
+          <Inp label="ארגון" value={form.organization} onChange={v=>up('organization',v)} placeholder="ארגון..." style={{flex:1}} />
+        </div>
+        {form.taskId&&taskBudgets.length>0&&(
+          <Sel label='שיוך לתקציב (אופציונלי)' value={form.budgetId} onChange={v=>up('budgetId',v)}
+            options={taskBudgets.map(b=>({value:b.id,label:`${RATE_TYPES.find(r=>r.value===b.type)?.label} — ₪${fmt(calcBudget(b).total)}`}))}
+            emptyLabel="-- ללא תקציב --" />
+        )}
+        <div style={{marginTop:12}}>
+          <label style={cs.label}>הערות</label>
+          <TA value={form.notes} onChange={v=>up('notes',v)} placeholder="הערות לשיוך..." rows={2} />
+        </div>
+        <div style={{display:'flex',gap:8,marginTop:12}}>
+          <Btn onClick={save} style={{flex:1}}>{editAid?'💾 עדכן':'+ שמור שיוך'}</Btn>
+          {editAid&&<Btn onClick={()=>{setEditAid(null);setForm(emptyAssign());}} variant="">✕</Btn>}
+        </div>
+      </div>
+
+      <div style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:12,padding:20}}>
+        <div style={cs.sectionTitle}>📋 שיוכים קיימים ({data.assignments.length})</div>
+        {data.assignments.length===0?<p style={{color:C.muted,fontSize:13}}>אין שיוכים עדיין</p>
+        :data.assignments.map(a=>{
+          const ti=allTasks.find(t=>t.taskId===a.taskId);
+          const bud=a.budgetId?data.budgets.find(b=>b.id===a.budgetId):null;
+          return (
+            <div key={a.id} style={{...cs.card,marginBottom:8}}>
+              <div style={{display:'flex',justifyContent:'space-between',alignItems:'flex-start'}}>
+                <div style={{flex:1,minWidth:0}}>
+                  <div style={{fontWeight:700,fontSize:14}}>{a.name}</div>
+                  {a.organization&&<div style={{fontSize:12,color:C.muted}}>{a.organization}</div>}
+                  <span style={chipStyle(a.type==='guide'?C.teal:C.pinkMid)}>{a.type==='guide'?'מנחה':'ספק'}</span>
+                  {ti&&<div style={{fontSize:11,color:C.muted,marginTop:4}}>{ti.projectName} / {ti.subprojectName} / {ti.taskName}</div>}
+                  {bud&&<div style={{fontSize:11,color:C.yellowBright,marginTop:2}}>₪{fmt(calcBudget(bud).total)}</div>}
+                  {a.notes&&<div style={{fontSize:11,color:C.muted,marginTop:4,fontStyle:'italic'}}>{a.notes}</div>}
+                </div>
+                <div style={{display:'flex',gap:4,flexShrink:0,marginRight:8}}>
+                  <Btn onClick={()=>load(a)} style={{padding:'4px 8px',fontSize:12}}>✏️</Btn>
+                  <Btn onClick={()=>del(a.id)} variant="danger" style={{padding:'4px 8px',fontSize:12}}>🗑</Btn>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+// ─── Section 4: Progress ──────────────────────────────────────────────────────
+function ProgressTracking({data,updateData}) {
+  const allTasks=getAllTasks(data);
+  const getTr=tid=>data.tracking.find(t=>t.taskId===tid)||{};
+  const updTr=(tid,ch)=>{
+    const ex=data.tracking.find(t=>t.taskId===tid);
+    if(ex)updateData({tracking:data.tracking.map(t=>t.taskId===tid?{...t,...ch}:t)});
+    else updateData({tracking:[...data.tracking,{id:uid(),taskId:tid,taskStatus:'לא התחיל',spent:'',notes:'',...ch}]});
+  };
+  const getTaskBudget=tid=>data.budgets.filter(b=>b.taskId===tid&&b.type!=='nsm').reduce((s,b)=>s+calcBudget(b).total,0);
+  const stColor=st=>({הושלם:C.successBrt,בתהליך:C.tealBright,בהמתנה:C.yellowBright}[st]||C.muted);
+
+  return (
+    <div>
+      <div style={cs.sectionTitle}>📊 מעקב ביצוע</div>
+      {allTasks.length===0?<p style={{color:C.muted}}>הוסף פרויקטים ומשימות תחילה בלשונית התכנון</p>:(
+        <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fill,minmax(340px,1fr))',gap:16}}>
+          {allTasks.map(({taskId,taskName,taskNotes,subprojectName,projectName})=>{
+            const tr=getTr(taskId);
+            const budget=getTaskBudget(taskId);
+            const spent=Number(tr.spent)||0;
+            const pct=budget>0?Math.min((spent/budget)*100,100):0;
+            const assigns=data.assignments.filter(a=>a.taskId===taskId);
+            const status=tr.taskStatus||'לא התחיל';
+            return (
+              <div key={taskId} style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:10,padding:16}}>
+                <div style={{display:'flex',justifyContent:'space-between',alignItems:'flex-start',marginBottom:10}}>
+                  <div>
+                    <div style={{fontWeight:700,fontSize:14}}>{taskName}</div>
+                    <div style={{fontSize:11,color:C.muted}}>{projectName} / {subprojectName}</div>
+                    {taskNotes&&<div style={{fontSize:11,color:C.muted,fontStyle:'italic',marginTop:2}}>{taskNotes}</div>}
+                  </div>
+                  <span style={{...chipStyle(stColor(status)),flexShrink:0,whiteSpace:'nowrap'}}>{status}</span>
+                </div>
+                <select value={status} onChange={e=>updTr(taskId,{taskStatus:e.target.value})} style={cs.input}>
+                  {STATUS_OPTIONS.map(s=><option key={s} value={s}>{s}</option>)}
+                </select>
+                {budget>0&&(
+                  <div style={{marginTop:12}}>
+                    <div style={{display:'flex',justifyContent:'space-between',fontSize:12,marginBottom:4}}>
+                      <span style={{color:C.muted}}>תקציב: ₪{fmt(budget)}</span>
+                      <span style={{color:spent>budget?C.dangerBrt:C.text}}>הוצאה: ₪{fmt(spent)}</span>
+                    </div>
+                    <div style={{height:8,background:C.navyMid,borderRadius:4,overflow:'hidden'}}>
+                      <div style={{height:'100%',width:`${pct}%`,borderRadius:4,transition:'width .3s',
+                        background:pct>95?C.dangerBrt:pct>75?C.yellowBright:C.tealBright}} />
+                    </div>
+                    <div style={{marginTop:8}}>
+                      <label style={cs.label}>הוצאה בפועל (₪)</label>
+                      <input type="number" value={tr.spent??''} placeholder="0"
+                        onChange={e=>updTr(taskId,{spent:e.target.value===''?'':Number(e.target.value)})}
+                        style={cs.input} />
+                    </div>
+                  </div>
+                )}
+                {assigns.length>0&&(
+                  <div style={{marginTop:8}}>
+                    {assigns.map(a=>(
+                      <span key={a.id} style={{...chipStyle(a.type==='guide'?C.tealMid:C.pinkMid),margin:'2px',display:'inline-block'}}>
+                        {a.name}{a.organization?` (${a.organization})`:''}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <div style={{marginTop:10}}>
+                  <label style={cs.label}>הערות מעקב</label>
+                  <TA value={tr.notes??''} onChange={v=>updTr(taskId,{notes:v})} placeholder="הערות..." rows={2} />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─── Section 5: Summary ───────────────────────────────────────────────────────
+function ProjectSummary({data,updateData}) {
+  const [fPid,setFPid]=useState('');
+  const [fSpid,setFSpid]=useState('');
+  const [fTid,setFTid]=useState('');
+  const [fAssign,setFAssign]=useState('');
+  const [summaryTxt,setSummaryTxt]=useState('');
+
+  const selP=data.projects.find(p=>p.id===fPid);
+  const subprojects=selP?.subprojects||[];
+  const selSp=subprojects.find(sp=>sp.id===fSpid);
+  const tasks=selSp?.tasks||[];
+  const allTasks=getAllTasks(data);
+  const allAssignees=[...new Set(data.assignments.map(a=>a.name).filter(Boolean))];
+
+  const fBudgets=data.budgets.filter(b=>{
+    if(fPid&&b.projectId!==fPid)return false;
+    if(fSpid&&b.subprojectId!==fSpid)return false;
+    if(fTid&&b.taskId!==fTid)return false;
+    if(fAssign&&!data.assignments.some(a=>a.taskId===b.taskId&&a.name===fAssign))return false;
+    return true;
+  });
+  const mainBudgets=fBudgets.filter(b=>b.type!=='nsm');
+  const nsmBudgets =fBudgets.filter(b=>b.type==='nsm');
+  const mainTotal  =mainBudgets.reduce((s,b)=>s+calcBudget(b).total,0);
+  const nsmTotal   =nsmBudgets.reduce((s,b)=>s+calcBudget(b).total,0);
+  const byType     =mainBudgets.reduce((acc,b)=>{acc[b.type]=(acc[b.type]||0)+calcBudget(b).total;return acc;},{});
+
+  const fTaskIds=allTasks.filter(t=>{
+    if(fPid&&t.projectId!==fPid)return false;
+    if(fSpid&&t.subprojectId!==fSpid)return false;
+    if(fTid&&t.taskId!==fTid)return false;
+    return true;
+  }).map(t=>t.taskId);
+
+  const statusCounts=fTaskIds.reduce((acc,tid)=>{
+    const st=data.tracking.find(t=>t.taskId===tid)?.taskStatus||'לא התחיל';
+    acc[st]=(acc[st]||0)+1;return acc;
+  },{});
+
+  const saveSummary=()=>{
+    if(!summaryTxt.trim())return;
+    updateData({summaries:[...(data.summaries||[]),{id:uid(),projectId:fPid,text:summaryTxt,date:new Date().toLocaleDateString('he-IL'),createdAt:Date.now()}]});
+    setSummaryTxt('');
+  };
+  const delSummary=sid=>{if(!confirm('למחוק?'))return;updateData({summaries:(data.summaries||[]).filter(s=>s.id!==sid)});};
+
+  const exportExcel=()=>{
+    const wb=XLSX.utils.book_new();
+    const rows1=[];
+    for(const p of data.projects) for(const sp of p.subprojects||[]) for(const t of sp.tasks||[]){
+      const tr=data.tracking.find(x=>x.taskId===t.id)||{};
+      rows1.push({'פרויקט':p.name,'תת-פרויקט':sp.name,'משימה':t.name,'הערות משימה':t.notes||'','סטטוס':tr.taskStatus||'לא התחיל','הוצאה בפועל (₪)':tr.spent||0,'הערות מעקב':tr.notes||''});
+    }
+    XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(rows1.length?rows1:[{}]),'פרויקטים ומשימות');
+
+    const rows2=data.budgets.map(b=>{
+      const bc=calcBudget(b);
+      return {'פרויקט':findProject(data,b.projectId)?.name||'','תת-פרויקט':findSubproject(data,b.projectId,b.subprojectId)?.name||'',
+        'משימה':findTask(data,b.projectId,b.subprojectId,b.taskId)?.name||'','סוג תעריף':RATE_TYPES.find(r=>r.value===b.type)?.label||'',
+        'מנחים':b.numGuides||'','מפגשים':b.numMeetings||'','שעות הנחייה':b.guidanceHours||'','שעות כתיבה':b.writingHours||'',
+        'שעות פיתוח':b.devHours||'','ק"מ':b.travelKm||DEFAULT_KM,'בסיס (₪)':bc.subtotal||0,'תוספות (₪)':bc.additions||0,'סה"כ (₪)':bc.total,'הערות':b.notes||''};
+    });
+    XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(rows2.length?rows2:[{}]),'תקציבים');
+
+    const rows3=data.assignments.map(a=>{
+      const ti=allTasks.find(t=>t.taskId===a.taskId);
+      return {'פרויקט':ti?.projectName||'','תת-פרויקט':ti?.subprojectName||'','משימה':ti?.taskName||'','סוג':a.type==='guide'?'מנחה':'ספק','שם':a.name,'ארגון':a.organization||'','הערות':a.notes||''};
+    });
+    XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(rows3.length?rows3:[{}]),'שיוכים');
+
+    const rows4=[
+      {'קטגוריה':'תקציב ראשי סה"כ (קואליציה + פרילנס + ספק)','סכום (₪)':mainTotal},
+      {'קטגוריה':'  מתוכו: קואליציה','סכום (₪)':byType.coalition||0},
+      {'קטגוריה':'  מתוכו: פרילנס',  'סכום (₪)':byType.freelance||0},
+      {'קטגוריה':'  מתוכו: ספקים',   'סכום (₪)':byType.supplier||0},
+      {'קטגוריה':'נש"מ סה"כ (לעיון)','סכום (₪)':nsmTotal},
+    ];
+    XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(rows4),'סיכום תקציבי');
+
+    XLSX.writeFile(wb,'itc-portal.xlsx');
+  };
+
+  const visSummaries=(data.summaries||[]).filter(s=>!fPid||s.projectId===fPid);
+
+  return (
+    <div style={{display:'grid',gridTemplateColumns:'260px 1fr',gap:20}}>
+      {/* Sidebar */}
+      <div style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:12,padding:18,alignSelf:'start',position:'sticky',top:16}}>
+        <div style={cs.sectionTitle}>🔍 סינון</div>
+        <div style={{marginBottom:12}}>
+          <Sel label="פרויקט" value={fPid}
+            onChange={v=>{setFPid(v);setFSpid('');setFTid('');}}
+            options={data.projects.map(p=>({value:p.id,label:p.name}))} emptyLabel="כל הפרויקטים" />
+        </div>
+        {fPid&&<div style={{marginBottom:12}}>
+          <Sel label="תת-פרויקט" value={fSpid} onChange={v=>{setFSpid(v);setFTid('');}}
+            options={subprojects.map(sp=>({value:sp.id,label:sp.name}))} emptyLabel="כולם" />
+        </div>}
+        {fSpid&&<div style={{marginBottom:12}}>
+          <Sel label="משימה" value={fTid} onChange={setFTid}
+            options={tasks.map(t=>({value:t.id,label:t.name}))} emptyLabel="כולן" />
+        </div>}
+        <div style={{marginBottom:16}}>
+          <Sel label="מנחה / ספק" value={fAssign} onChange={setFAssign}
+            options={allAssignees.map(a=>({value:a,label:a}))} emptyLabel="כולם" />
+        </div>
+        <Divider />
+        <Btn onClick={exportExcel} variant="yellow" style={{width:'100%',padding:'10px 16px'}}>
+          📥 ייצוא לאקסל
+        </Btn>
+      </div>
+
+      {/* Main */}
+      <div>
+        {/* Budget summary cards */}
+        <div style={{display:'grid',gridTemplateColumns:nsmTotal>0?'1fr 1fr':'1fr',gap:16,marginBottom:16}}>
+          <div style={{background:C.teal+'20',border:`1px solid ${C.tealMid}`,borderRadius:12,padding:20}}>
+            <div style={{fontSize:12,color:C.muted,marginBottom:4}}>תקציב ראשי (קואליציה + פרילנס + ספק)</div>
+            <div style={{fontSize:34,fontWeight:900,color:C.tealBright,marginBottom:12}}>₪{fmt(mainTotal)}</div>
+            {byType.coalition>0&&<MoneyRow label="קואליציה" value={byType.coalition} />}
+            {byType.freelance>0&&<MoneyRow label="פרילנס"   value={byType.freelance} />}
+            {byType.supplier >0&&<MoneyRow label="ספקים"    value={byType.supplier} />}
+          </div>
+          {nsmTotal>0&&(
+            <div style={{background:C.yellow+'20',border:`1px solid ${C.yellowMid}`,borderRadius:12,padding:20}}>
+              <div style={{fontSize:12,color:C.muted,marginBottom:4}}>תעריפי נש"מ (לעיון בלבד)</div>
+              <div style={{fontSize:34,fontWeight:900,color:C.yellowBright}}>₪{fmt(nsmTotal)}</div>
+            </div>
+          )}
+        </div>
+
+        {/* Status counts */}
+        {fTaskIds.length>0&&(
+          <div style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:12,padding:18,marginBottom:16}}>
+            <div style={{fontSize:15,fontWeight:700,color:C.textBright,marginBottom:12}}>✅ סטטוס משימות</div>
+            <div style={{display:'flex',gap:12,flexWrap:'wrap'}}>
+              {Object.entries(statusCounts).map(([st,cnt])=>(
+                <div key={st} style={{background:C.navyMid,borderRadius:8,padding:'12px 20px',textAlign:'center',minWidth:80}}>
+                  <div style={{fontSize:26,fontWeight:900,color:{הושלם:C.successBrt,בתהליך:C.tealBright,בהמתנה:C.yellowBright}[st]||C.muted}}>{cnt}</div>
+                  <div style={{fontSize:12,color:C.muted}}>{st}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Budget detail */}
+        {fBudgets.length>0&&(
+          <div style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:12,padding:18,marginBottom:16}}>
+            <div style={{fontSize:15,fontWeight:700,color:C.textBright,marginBottom:12}}>💰 פירוט תקציבים</div>
+            {fBudgets.map(b=>{
+              const proj=findProject(data,b.projectId),sp=findSubproject(data,b.projectId,b.subprojectId);
+              const task=findTask(data,b.projectId,b.subprojectId,b.taskId),bc=calcBudget(b);
+              const tl=RATE_TYPES.find(r=>r.value===b.type)?.label;
+              const tc=b.type==='nsm'?C.yellowBright:b.type==='coalition'?C.tealBright:b.type==='freelance'?C.pinkBright:C.text;
+              return (
+                <div key={b.id} style={{display:'flex',justifyContent:'space-between',alignItems:'center',padding:'8px 0',borderBottom:`1px solid ${C.border}`}}>
+                  <div>
+                    <span style={{fontSize:13}}>{proj?.name}</span>
+                    {sp&&<span style={{fontSize:12,color:C.muted}}> / {sp.name}</span>}
+                    {task&&<span style={{fontSize:12,color:C.muted}}> / {task.name}</span>}
+                    <span style={{...chipStyle(b.type==='nsm'?C.yellow:C.teal),marginRight:8}}>{tl}</span>
+                  </div>
+                  <span style={{fontWeight:700,color:tc,fontVariantNumeric:'tabular-nums'}}>₪{fmt(bc.total)}</span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Summary notes */}
+        <div style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:12,padding:18}}>
+          <div style={{fontSize:15,fontWeight:700,color:C.textBright,marginBottom:12}}>📝 תיעוד וסיכום</div>
+          <TA value={summaryTxt} onChange={setSummaryTxt} placeholder="כתוב סיכום, הערות, מסקנות..." rows={4} />
+          <Btn onClick={saveSummary} style={{marginTop:10,marginBottom:16}}>+ שמור רשומה</Btn>
+          {visSummaries.length===0?<p style={{color:C.muted,fontSize:13}}>אין רשומות עדיין</p>
+          :[...visSummaries].sort((a,b)=>(b.createdAt||0)-(a.createdAt||0)).map(entry=>(
+            <div key={entry.id} style={{...cs.card,marginBottom:8}}>
+              <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:6}}>
+                <span style={{fontSize:11,color:C.muted}}>{entry.date}</span>
+                <Btn onClick={()=>delSummary(entry.id)} variant="danger" style={{padding:'3px 8px',fontSize:12}}>🗑</Btn>
+              </div>
+              <div style={{fontSize:13,whiteSpace:'pre-wrap',color:C.text}}>{entry.text}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Main App ─────────────────────────────────────────────────────────────────
+const TABS=[
+  {label:'תכנון פרויקט',icon:'📋',comp:ProjectPlanning},
+  {label:'הקמת תקציב',  icon:'💰',comp:BudgetSetup},
+  {label:'שיוך משימות', icon:'👥',comp:TaskAssignment},
+  {label:'מעקב ביצוע',  icon:'📊',comp:ProgressTracking},
+  {label:'תיעוד וסיכום',icon:'📝',comp:ProjectSummary},
+];
+
+function App() {
+  const [activeTab,setActiveTab]=useState(0);
+  const [loading,setLoading]=useState(true);
+  const [data,setData]=useState(EMPTY_DATA);
+  const [saved,setSaved]=useState(false);
+
+  useEffect(()=>{
+    try {
+      const stored=localStorage.getItem(STORAGE_KEY);
+      if(stored) setData(JSON.parse(stored));
+    } catch{}
+    setLoading(false);
+  },[]);
+
+  const updateData=useCallback(changes=>{
+    setData(prev=>{
+      const nd={...prev,...changes};
+      try{localStorage.setItem(STORAGE_KEY,JSON.stringify(nd));}catch{}
+      setSaved(true);
+      setTimeout(()=>setSaved(false),1400);
+      return nd;
+    });
+  },[]);
+
+  const ActiveComp=TABS[activeTab].comp;
+
+  const totalProjects=data.projects.length;
+  const totalBudgets=data.budgets.length;
+  const totalAssign=data.assignments.length;
+
+  return (
+    <div style={{minHeight:'100vh',backgroundColor:C.bg,color:C.text}}>
+      {/* Header */}
+      <div style={{background:`linear-gradient(160deg,${C.navy} 0%,${C.teal+'CC'} 100%)`,
+        borderBottom:`2px solid ${C.tealBright}44`,position:'sticky',top:0,zIndex:100,
+        boxShadow:'0 4px 24px rgba(0,0,0,0.5)'}}>
+        <div style={{maxWidth:1420,margin:'0 auto',padding:'0 24px'}}>
+          <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',paddingTop:14}}>
+            <div>
+              <div style={{fontSize:20,fontWeight:900,color:C.textBright,letterSpacing:-0.5}}>
+                🏗️ פורטל ניהול תכניות
+              </div>
+              <div style={{fontSize:11,color:C.muted,marginTop:1}}>ניהול פרויקטים · תקציבים · משימות · מעקב</div>
+            </div>
+            <div style={{display:'flex',alignItems:'center',gap:10}}>
+              {saved&&<span style={{fontSize:11,color:C.successBrt,background:C.success+'30',padding:'3px 10px',borderRadius:12,border:`1px solid ${C.successBrt}44`}}>✓ נשמר</span>}
+              <span style={{fontSize:12,color:C.muted}}>{totalProjects} פרויקטים</span>
+              <span style={{color:C.border}}>·</span>
+              <span style={{fontSize:12,color:C.muted}}>{totalBudgets} תקציבים</span>
+              <span style={{color:C.border}}>·</span>
+              <span style={{fontSize:12,color:C.muted}}>{totalAssign} שיוכים</span>
+            </div>
+          </div>
+          <div style={{display:'flex',gap:0,marginTop:12,overflowX:'auto'}}>
+            {TABS.map((tab,i)=>(
+              <button key={i} onClick={()=>setActiveTab(i)} style={{
+                padding:'11px 20px',border:'none',cursor:'pointer',fontFamily:'inherit',
+                fontSize:13,fontWeight:activeTab===i?800:500,whiteSpace:'nowrap',
+                background:activeTab===i?C.bg:'transparent',
+                color:activeTab===i?C.tealBright:C.muted,
+                borderTop:activeTab===i?`3px solid ${C.tealBright}`:'3px solid transparent',
+                borderRadius:activeTab===i?'6px 6px 0 0':'0',
+                transition:'all .2s',
+              }}>
+                <span style={{marginLeft:6}}>{tab.icon}</span>{tab.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Content */}
+      <div style={{maxWidth:1420,margin:'0 auto',padding:24}}>
+        {loading?(
+          <div style={{textAlign:'center',padding:80,color:C.muted,fontSize:18}}>⏳ טוען נתונים...</div>
+        ):(
+          <ActiveComp data={data} updateData={updateData} />
+        )}
+      </div>
+
+      {/* Footer */}
+      <div style={{textAlign:'center',padding:'20px 24px',borderTop:`1px solid ${C.border}`,color:C.muted,fontSize:11,marginTop:40}}>
+        פורטל ניהול תכניות — נתונים נשמרים מקומית בדפדפן
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
